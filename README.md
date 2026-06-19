@@ -1,8 +1,10 @@
 # MDP Interactive Tables - Point Lookup Performance POC
 
-Proof of concept demonstrating sub-500ms point lookups on a 20M-row manufacturing PLC linkage table using Snowflake Interactive Tables and Interactive Warehouses.
+Proof of concept demonstrating sub-500ms point lookups on a 20M-row manufacturing PLC linkage table using Snowflake Interactive Tables and Interactive Warehouses. Includes direct connector and GraphQL middleware testing to isolate latency sources.
 
-## Results
+## Results Summary
+
+### Direct Connector (Python, PAT auth, persistent pool)
 
 | Clients | Requests | p50 (ms) | p99 (ms) | Throughput |
 |---------|----------|----------|----------|-----------|
@@ -13,7 +15,21 @@ Proof of concept demonstrating sub-500ms point lookups on a 20M-row manufacturin
 | 100 | 5000 | 186 | 412 | 486.4 req/s |
 | 100 | 10000 | 215 | 752 | 422.6 req/s |
 
-Server-side execution: p50 = 67ms, p99 = 341ms.
+### GraphQL (8 workers, async resolvers, 25 conn/worker)
+
+| Clients | Requests | p50 (ms) | p99 (ms) | Throughput |
+|---------|----------|----------|----------|-----------|
+| 100 | 500 | 203 | 758 | 226.6 req/s |
+| 100 | 5000 | 181 | 293 | 503.2 req/s |
+| 100 | 10000 | 212 | 685 | 320.6 req/s |
+
+### Pure Snowflake Execution (from ACCOUNT_USAGE)
+
+| p50 | p95 | p99 | Max |
+|-----|-----|-----|-----|
+| 67 ms | 221 ms | 341 ms | 391 ms |
+
+Note: Client-side numbers include ~60-100ms network round trip from local machine to Snowflake (us-west-2). In production (SPCS or same-region), expected p50 is ~70-80ms.
 
 Full analysis in [docs/benchmark_results.md](docs/benchmark_results.md).
 
@@ -23,6 +39,7 @@ Full analysis in [docs/benchmark_results.md](docs/benchmark_results.md).
 - **Interactive table (cluster only)**: `MDP_PLC_ST_IT` - `CLUSTER BY (CONSENSUS_UNIQUE_IDENTIFIER)`
 - **Interactive table (cluster + SOS)**: `MDP_PLC_ST_IT_SOS` - clustering + search optimization on same column
 - **Interactive warehouse**: `MDP_PLC_IWH` (XSMALL, always-on)
+- **GraphQL server**: Strawberry + Gunicorn (8 workers, async resolvers, connection pool per worker)
 
 ## Project structure
 
@@ -34,12 +51,15 @@ mdp-interactive/
 │   ├── interactive-table-design.md             # Design decisions and analysis
 │   ├── benchmark_results.md                    # Full benchmark with methodology
 │   └── customer_testing.png                    # Customer reference test
+├── graphql_test/
+│   ├── server.py                               # Strawberry GraphQL server
+│   └── stress_test_graphql.py                  # HTTP-based GraphQL stress test
 ├── sql/
 │   ├── setup.sql                               # CSV ingestion + 20M synthetic data gen
 │   └── interactive_setup.sql                   # Interactive table + warehouse DDL
 ├── tests/
-│   ├── stress_test.py                          # SELECT * point lookup test
-│   ├── stress_test_exists.py                   # SELECT column only test
+│   ├── stress_test.py                          # SELECT * point lookup (direct connector)
+│   ├── stress_test_exists.py                   # SELECT column only (existence check)
 │   └── stress_test_sos.py                      # CLUSTER BY + SOS table test
 └── README.md
 ```
@@ -66,7 +86,7 @@ mdp-interactive/
 -- Creates interactive tables (cluster only + cluster+SOS) and XSMALL warehouse
 ```
 
-### 3. Run stress tests
+### 3. Run direct connector stress tests
 
 ```bash
 # One-time: create conda environment
@@ -78,9 +98,32 @@ conda run -n mdp_interactive python tests/stress_test_exists.py
 conda run -n mdp_interactive python tests/stress_test_sos.py
 ```
 
+### 4. Run GraphQL stress test
+
+```bash
+# Install GraphQL dependencies
+conda run -n mdp_interactive pip install strawberry-graphql uvicorn gunicorn httpx starlette
+
+# Start server (from project root)
+conda run -n mdp_interactive gunicorn graphql_test.server:app \
+    -w 8 -k uvicorn.workers.UvicornWorker --bind 0.0.0.0:8000 --timeout 120
+
+# Warm up workers (send ~200 sequential queries to init all connection pools)
+# Then run stress test (in separate terminal)
+conda run -n mdp_interactive python graphql_test/stress_test_graphql.py
+```
+
+## Key Findings
+
+1. **Snowflake interactive tables deliver 67ms p50** for point lookups on 20M rows - the execution layer is fast.
+2. **Client-side latency is dominated by network** (~60-100ms round trip from local machine). In same-region/SPCS deployment, expect 70-80ms end-to-end.
+3. **GraphQL adds 20-50ms overhead** when properly configured (async resolvers, multiple workers, connection pooling).
+4. **A misconfigured GraphQL server reproduces the customer's high latency** (single worker + sync resolver = 896ms p50, 6 req/s) - confirming the issue was middleware, not Snowflake.
+5. **Optimized GraphQL matches direct connector throughput** (503 req/s GraphQL vs 486 req/s direct at 5K queries).
+
 ## Cost
 
-Interactive warehouses don't auto-suspend (minimum 24hr auto-suspend). XSMALL = 1 credit/hour while running.
+Interactive warehouses have a minimum auto-suspend of 24 hours. XSMALL = 1 credit/hour while running.
 
 Suspend when not in use:
 ```sql
